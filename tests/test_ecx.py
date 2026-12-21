@@ -230,3 +230,146 @@ class TestPostForkChainwork(ElectrumTestCase):
         # complete periods were cached by hash
         self.assertIn(f"{FORK + 2 * P - 1:064x}", _CHAINWORK_CACHE)
         self.assertNotIn(f"{FORK + 2 * P + 2:064x}", _CHAINWORK_CACHE)
+
+
+# -- ASERT (ecash v1.3.0, activation 987840) ----------------------------------
+
+ASERT = ecx.ASERT_HEIGHT
+# CalculateASERTTarget runs on the mainnet powLimit, which is Electrum's MAX_TARGET.
+REGTEST_LIMIT = 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
+
+
+def _asert_bits(anchor_bits: int, time_diff: int, height_diff: int, limit: int = MAX_TARGET) -> int:
+    t = ecx.asert_target(Blockchain.bits_to_target(anchor_bits), time_diff, height_diff, limit)
+    return Blockchain.target_to_bits(t)
+
+
+class TestAsertArithmetic(ElectrumTestCase):
+
+    def test_parameters(self):
+        # ecash-com/bitcoin src/kernel/chainparams.cpp, commit fbe09f6a58
+        self.assertEqual(987840, ecx.ASERT_HEIGHT)
+        self.assertEqual(987839, ecx.ASERT_ANCHOR_HEIGHT)
+        self.assertEqual(172800, ecx.ASERT_HALF_LIFE)
+        self.assertEqual(0, (ASERT - FORK) % P)
+
+    def test_node_vectors(self):
+        # every case of pow_tests.cpp asert_compact_targets
+        # (rows 1, 2, 8 are aserti3-2d run06 from Bitcoin Cash Node)
+        cases = [
+            (0x1802aee8, 1200, 1, MAX_TARGET, 0x1802aee8),
+            (0x1802aee8, 1310, 2, MAX_TARGET, 0x1802ad91),
+            (0x1802aee8, 7099, 8, MAX_TARGET, 0x1802b39c),
+            (0x19020000, 173400, 288, MAX_TARGET, 0x19020000),
+            (0x19020000, 600, 288, MAX_TARGET, 0x19010000),
+            (0x19020000, 346200, 288, MAX_TARGET, 0x19040000),
+            (0x19020000, -4_000_000_000, 0, MAX_TARGET, 0x01010000),
+            (0x19020000, 4_000_000_000, 0, MAX_TARGET, 0x1d00ffff),
+            (0x207fffff, 600, 0, REGTEST_LIMIT, 0x207fffff),
+            (0x207fffff, 600, 288, REGTEST_LIMIT, 0x203fffff),
+        ]
+        for anchor_bits, time_diff, height_diff, limit, expected in cases:
+            with self.subTest(anchor_bits=hex(anchor_bits), time_diff=time_diff, height_diff=height_diff):
+                self.assertEqual(expected, _asert_bits(anchor_bits, time_diff, height_diff, limit))
+
+    def test_invalid_anchor_rejected(self):
+        # node returns 0 for 0x1d80ffff (negative); we refuse before computing
+        with self.assertRaises(ValueError):
+            ecx.asert_target(0, 600, 0, MAX_TARGET)
+        with self.assertRaises(ValueError):
+            ecx.asert_target(MAX_TARGET + 1, 600, 0, MAX_TARGET)
+        with self.assertRaises(ValueError):
+            ecx.asert_target(MAX_TARGET, 600, -1, MAX_TARGET)
+
+    def test_exponent_truncates_toward_zero(self):
+        # a negative, non-integral exponent: Python floor division would give a
+        # target one step lower than the C++'s truncation
+        self.assertEqual(0x1802ad91, _asert_bits(0x1802aee8, 1310, 2))
+
+
+# Real ECX mainnet headers (height: timestamp, bits), from explorer.ecash.ninja.
+# 987844 is earlier than its parent: legal (MTP rule) and a negative-exponent case.
+MAINNET_ASERT_HEADERS = {
+    987838: (1797845353, 0x181c90fe),
+    987839: (1797845976, 0x181c90fe),   # anchor: last 288-DAA block
+    987840: (1797846009, 0x181c91a9),   # first ASERT block
+    987841: (1797846887, 0x181c8125),
+    987842: (1797847143, 0x181c894a),
+    987843: (1797848252, 0x181c7f31),
+    987844: (1797848234, 0x181c8e17),
+    987845: (1797849335, 0x181c7c11),
+}
+
+
+class TestAsertTargetForHeight(ElectrumTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.bc_mgr = BlockchainManager(headers_dir=Path(self.electrum_path))
+        self.chain = self.bc_mgr.get_best_chain()
+        self.headers = {h: _hdr(bits, ts) for h, (ts, bits) in MAINNET_ASERT_HEADERS.items()}
+
+    def test_matches_real_mainnet_headers(self):
+        lookup = self.headers.get
+        for h in range(ASERT, max(self.headers) + 1):
+            with self.subTest(height=h):
+                target = self.chain.get_target_for_height(h, lookup)
+                self.assertEqual(self.headers[h]['bits'], Blockchain.target_to_bits(target))
+
+    def test_legacy_rule_would_have_rejected_activation_block(self):
+        # what 4.8.3-ecx3 expected at 987840 (a 288 retarget) was 0x18198175;
+        # the point of this test is that the ASERT branch is actually taken
+        target = self.chain.get_target_for_height(ASERT, self.headers.get)
+        self.assertNotEqual(0x18198175, Blockchain.target_to_bits(target))
+
+    def test_missing_anchor_raises(self):
+        headers = dict(self.headers)
+        del headers[ecx.ASERT_ANCHOR_HEIGHT - 1]
+        with self.assertRaises(MissingHeader):
+            self.chain.get_target_for_height(ASERT + 1, headers.get)
+
+
+class TestAsertChainwork(TestPostForkChainwork):
+
+    def test_sums_work_per_header_after_asert(self):
+        bits_legacy = 0x181c90fe
+        work = lambda b: Blockchain._work_for_target(Blockchain.bits_to_target(b))
+        asert_bits = lambda h: 0x181c0000 + (h - ASERT)  # every header different
+
+        def read_header(h):
+            if h < FORK:
+                return None
+            return _hdr(bits_legacy if h < ASERT else asert_bits(h), 0)
+        with mock.patch.object(self.chain, 'read_header', side_effect=read_header), \
+             mock.patch.object(self.chain, 'get_hash', side_effect=lambda h: f"{h:064x}"), \
+             mock.patch.object(self.chain, '_get_chainwork_bitcoin', return_value=0):
+            base = (ASERT - FORK) * work(bits_legacy)
+            self.assertEqual(base, self.chain.get_chainwork(ASERT - 1))
+            self.assertEqual(base + work(asert_bits(ASERT)), self.chain.get_chainwork(ASERT))
+            full = base + sum(work(asert_bits(h)) for h in range(ASERT, ASERT + P))
+            self.assertEqual(full, self.chain.get_chainwork(ASERT + P - 1))
+            self.assertEqual(full + work(asert_bits(ASERT + P)) + work(asert_bits(ASERT + P + 1)),
+                             self.chain.get_chainwork(ASERT + P + 1))
+
+
+# -- Coinbase maturity (ecash v1.4.0) -----------------------------------------
+
+class TestCoinbaseMaturity(ElectrumTestCase):
+
+    def test_boundary(self):
+        # src/consensus/params.h CoinbaseMaturity, commit 24e57e1ebc
+        self.assertEqual(987840, ecx.ECASH_COINBASE_MATURITY_HEIGHT)
+        self.assertEqual(100, ecx.coinbase_maturity(0))
+        self.assertEqual(100, ecx.coinbase_maturity(987839))
+        self.assertEqual(4032, ecx.coinbase_maturity(987840))
+        self.assertEqual(4032, ecx.coinbase_maturity(10**9))
+
+    def test_same_rule_as_check_tx_inputs(self):
+        # node: invalid iff spend_height - coinbase_height < maturity;
+        # address_synchronizer: immature iff coinbase_height + maturity > mempool_height
+        immature = lambda cb, spend: cb + ecx.coinbase_maturity(cb) > spend
+        self.assertTrue(immature(987839, 987839 + 99))
+        self.assertFalse(immature(987839, 987839 + 100))
+        self.assertTrue(immature(987840, 987840 + 100))
+        self.assertTrue(immature(987840, 987840 + 4031))
+        self.assertFalse(immature(987840, 987840 + 4032))

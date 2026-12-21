@@ -670,6 +670,8 @@ class Blockchain(Logger):
         last = header_at(height - 1)
         if last is None:
             raise MissingHeader(height - 1)
+        if height >= ecx.ASERT_HEIGHT:
+            return self._get_asert_target(last, height, header_at)
         last_target = self.bits_to_target(last['bits'])
         if not ecx.is_post_fork_retarget_height(height):
             # pow.cpp: not on an interval boundary -> `return pindexLast->nBits`
@@ -681,6 +683,29 @@ class Blockchain(Logger):
         new_target = ecx.post_fork_next_target(
             last_target, first['timestamp'], last['timestamp'], MAX_TARGET)
         # not any target can be represented in 32 bits (GetCompact rounding):
+        return self.bits_to_target(self.target_to_bits(new_target))
+
+    def _get_asert_target(self, last: dict, height: int, header_at) -> int:
+        """ECX: ASERT target for `height` >= ecx.ASERT_HEIGHT (GetNextASERTWorkRequired).
+
+        The anchor is this branch's own block at ASERT_ANCHOR_HEIGHT; header_at
+        resolves it through the fork's parents, as GetAncestor does.
+        """
+        anchor_height = ecx.ASERT_ANCHOR_HEIGHT
+        anchor = header_at(anchor_height)
+        if anchor is None:
+            raise MissingHeader(anchor_height)
+        anchor_parent = header_at(anchor_height - 1)
+        if anchor_parent is None:
+            raise MissingHeader(anchor_height - 1)
+        anchor_target = self.bits_to_target(anchor['bits'])
+        if anchor_target == 0 or anchor_target > MAX_TARGET:  # DeriveTarget
+            raise InvalidHeader(f"invalid ASERT anchor bits {anchor['bits']:#x}")
+        new_target = ecx.asert_target(
+            anchor_target,
+            last['timestamp'] - anchor_parent['timestamp'],
+            (height - 1) - anchor_height,
+            MAX_TARGET)
         return self.bits_to_target(self.target_to_bits(new_target))
 
     @classmethod
@@ -752,7 +777,9 @@ class Blockchain(Logger):
 
         After the fork, bits are constant within each 288-block retarget period
         and the periods start at the fork (ECASH_HEIGHT % 288 == 0), so work is
-        summed period by period from the stored headers. Post-fork headers are
+        summed period by period from the stored headers (per header from
+        ASERT_HEIGHT on, where bits change every block; the cache stays per
+        period). Post-fork headers are
         never in the checkpoint region (make-checkpoints.py stops at the fork),
         so they are always on disk once the chain has reached them.
         """
@@ -760,11 +787,19 @@ class Blockchain(Logger):
         period = ecx.POST_FORK_RETARGET_INTERVAL
         assert height >= fork, height
 
-        def work_in_period_starting_at(start: int) -> int:
-            header = self.read_header(start)
+        def work_of_header(h: int) -> int:
+            header = self.read_header(h)
             if header is None:
-                raise MissingHeader(start)
+                raise MissingHeader(h)
             return self._work_for_target(self.bits_to_target(header['bits']))
+
+        def work_in_blocks(start: int, count: int) -> int:
+            # Under the 288-block DAA bits are constant within a period, so one
+            # header speaks for all. Under ASERT every header has its own bits.
+            # ASERT_HEIGHT is a period boundary, so no period mixes the two.
+            if start < ecx.ASERT_HEIGHT:
+                return count * work_of_header(start)
+            return sum(work_of_header(h) for h in range(start, start + count))
 
         # last block of the last complete period at or below `height`; fork-1 if none
         last_period_end = fork - 1 + (height - fork + 1) // period * period
@@ -781,10 +816,10 @@ class Blockchain(Logger):
             running_total = _CHAINWORK_CACHE[self.get_hash(cached_height)]
         while cached_height < last_period_end:
             cached_height += period
-            running_total += period * work_in_period_starting_at(cached_height - period + 1)
+            running_total += work_in_blocks(cached_height - period + 1, period)
             _CHAINWORK_CACHE[self.get_hash(cached_height)] = running_total
         if height > last_period_end:
-            running_total += (height - last_period_end) * work_in_period_starting_at(last_period_end + 1)
+            running_total += work_in_blocks(last_period_end + 1, height - last_period_end)
         return running_total
 
     def _get_chainwork_bitcoin(self, height: int) -> int:

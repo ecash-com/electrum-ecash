@@ -21,6 +21,9 @@ and that a wallet can see, are:
   2. A difficulty reset at the fork block         -> FORK_BITS below
   3. A new difficulty algorithm after the fork:
      288-block retarget, dampened 6:1             -> post_fork_next_target() below
+  4. From ASERT_HEIGHT, per-block ASERT (aserti3-2d) -> asert_target() below
+  5. From the same height, 4032-block coinbase
+     maturity                                     -> coinbase_maturity() below
 
 Everything else (reassigned Satoshi-era coins, OP_DRIVECHAIN, the BIP300/301
 rules) is invisible to a light client.
@@ -155,6 +158,94 @@ def post_fork_next_target(last_target: int, first_timestamp: int, last_timestamp
     return min(new_target, pow_limit)
 
 
+# -- ASERT (aserti3-2d), replacing the 288-block retarget ----------------------
+
+# From ASERT_HEIGHT on, every block's target is computed from a fixed anchor
+# with Bitcoin Cash's aserti3-2d (exponential, two-day half-life) instead of
+# the 288-block dampened retarget above. Source: ecash-com/bitcoin commit
+# fbe09f6a58 "consensus: activate ASERTI3-2D on ECX mainnet at height 987840"
+# (ecash v1.3.0): `consensus.ecash_asert_height` in src/kernel/chainparams.cpp,
+# CalculateASERTTarget / GetNextASERTWorkRequired in src/pow.cpp.
+#
+#   anchor        = the block at ASERT_HEIGHT - 1 (the last 288-DAA block)
+#   target(h)     = ASERT(anchor.bits,
+#                         time(h - 1) - time(anchor - 1),    <- anchor's PARENT
+#                         (h - 1) - anchor.height)
+#
+# Headers before ASERT_HEIGHT are unchanged: 288-block DAA from the fork on.
+# ASERT_HEIGHT == ECASH_HEIGHT + 49 * 288, a 288 boundary, so the last legacy
+# retarget period ends cleanly at the anchor.
+ASERT_HEIGHT = 987840
+ASERT_ANCHOR_HEIGHT = ASERT_HEIGHT - 1
+ASERT_HALF_LIFE = 2 * 24 * 60 * 60   # 172800 s
+TARGET_SPACING = 10 * 60             # nPowTargetSpacing
+
+assert ASERT_HEIGHT > ECASH_HEIGHT
+assert (ASERT_HEIGHT - ECASH_HEIGHT) % POST_FORK_RETARGET_INTERVAL == 0
+
+
+def asert_target(anchor_target: int, time_diff: int, height_diff: int, pow_limit: int) -> int:
+    """The raw (not yet compact-rounded) ASERT target.
+
+    Line-for-line port of CalculateASERTTarget in ecash-com/bitcoin src/pow.cpp.
+    `time_diff` is the parent's time minus the anchor's parent's time,
+    `height_diff` the parent's height minus the anchor's height. The caller
+    validates the anchor (DeriveTarget) and rounds through GetCompact.
+
+    Integer details that matter for exact agreement with the C++:
+      - the exponent division truncates toward zero (C++), not floor (Python //)
+      - the integer part is then taken with an arithmetic shift (floor)
+      - the anchor is reduced to its top 23 bits before scaling, so low bits of
+        the result are zero exactly as in the C++. No uint64 term can wrap: the
+        cubic peaks at ~1.8445e19 < 2**64 at frac = 0xffff.
+    """
+    if anchor_target <= 0 or anchor_target > pow_limit:
+        raise ValueError(f"invalid ASERT anchor target {anchor_target:#x}")
+    if height_diff < 0 or height_diff > 2**31 - 1:
+        raise ValueError(f"invalid ASERT height_diff {height_diff}")
+    half_life = ASERT_HALF_LIFE
+    radix = 1 << 16
+    expected = TARGET_SPACING * (height_diff + 1)
+    # Beyond 256 half-lives every positive 256-bit anchor reaches the same bound.
+    if time_diff >= expected + 256 * half_life:
+        return pow_limit
+    if time_diff <= expected - 256 * half_life:
+        return 1
+    num = (time_diff - expected) * radix
+    exponent = abs(num) // half_life * (1 if num >= 0 else -1)   # C++ truncation
+    frac = exponent & 0xffff                                     # static_cast<uint16_t>
+    factor = radix + ((195766423245049 * frac + 971821376 * frac * frac
+                       + 5127 * frac * frac * frac + (1 << 47)) >> 48)
+    anchor_shift = max(0, anchor_target.bit_length() - 23)
+    target = (anchor_target >> anchor_shift) * factor
+    shift = (exponent >> 16) + anchor_shift - 16                 # floor
+    if shift < 0:
+        target >>= -shift
+    else:
+        target <<= shift
+    return min(max(target, 1), pow_limit)
+
+
+# -- Coinbase maturity -------------------------------------------------------
+
+# ecash-com/bitcoin commit 24e57e1ebc (ecash v1.4.0, a soft fork): coinbases
+# created at or after ECASH_COINBASE_MATURITY_HEIGHT need 4032 confirmations
+# (four weeks) before they can be spent; earlier ones keep Bitcoin's 100.
+# `Consensus::Params::CoinbaseMaturity(coinbase_height)` in src/consensus/params.h.
+# Without this the wallet would count young coinbase outputs as spendable and
+# build transactions the network rejects (bad-txns-premature-spend-of-coinbase).
+COINBASE_MATURITY = 100                       # bitcoin.COINBASE_MATURITY
+ECASH_COINBASE_MATURITY = 4032
+ECASH_COINBASE_MATURITY_HEIGHT = 987840       # set equal to ASERT_HEIGHT upstream
+
+
+def coinbase_maturity(coinbase_height: int) -> int:
+    """Confirmations a coinbase output mined at `coinbase_height` needs."""
+    if coinbase_height >= ECASH_COINBASE_MATURITY_HEIGHT:
+        return ECASH_COINBASE_MATURITY
+    return COINBASE_MATURITY
+
+
 # -- Replay protection -------------------------------------------------------
 
 # ECX's IsFinalTx (src/consensus/tx_verify.cpp) short-circuits to "final" on
@@ -214,11 +305,12 @@ APP_NAME = "Electrum eCash"
 #
 # BUMP THIS WHENEVER THE CHAIN PARAMETERS ABOVE CHANGE, not only for feature
 # releases. ecx1 was an alphanet build, ecx2 betanet, ecx3 the first mainnet
-# build. Two binaries reporting the same version while syncing different chains
-# is precisely the confusion this fork exists to prevent -- and since ECX
-# addresses are indistinguishable from Bitcoin's, a user cannot tell which chain
-# they are on by looking.
-RELEASE = 3
+# build, ecx4 added ASERT and 4032-block coinbase maturity. Two binaries
+# reporting the same version while syncing different chains is precisely the
+# confusion this fork exists to prevent -- and since ECX addresses are
+# indistinguishable from Bitcoin's, a user cannot tell which chain they are on
+# by looking.
+RELEASE = 4
 
 SUMMARY = "eCash (ECX) Wallet"
 DESCRIPTION = ("A lightweight eCash (ECX) wallet, forked from Electrum. Startup is "

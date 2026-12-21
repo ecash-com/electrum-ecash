@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Dict, Optional, Set, Tuple, NamedTuple, Sequen
 
 from .crypto import sha256
 from . import bitcoin, util
-from .bitcoin import COINBASE_MATURITY
+from . import ecx  # ECX: per-height coinbase maturity
 from .util import (
     profiler, bfh, TxMinedInfo, UnrelatedTransactionException, InvalidTxSignature, with_lock, OldTaskGroup,
 )
@@ -1024,7 +1024,8 @@ class AddressSynchronizer(Logger, EventListener):
             v = utxo.value_sats()
             tx_height = utxo.block_height
             is_cb = utxo.is_coinbase_output()
-            if is_cb and tx_height + COINBASE_MATURITY > mempool_height:
+            # ECX: 4032 for coinbases from ecx.ECASH_COINBASE_MATURITY_HEIGHT on
+            if is_cb and tx_height + ecx.coinbase_maturity(tx_height) > mempool_height:
                 x += v
             elif tx_height > 0:
                 c += v
@@ -1099,7 +1100,7 @@ class AddressSynchronizer(Logger, EventListener):
                 if nonlocal_only and txo.block_height in (TX_HEIGHT_LOCAL, TX_HEIGHT_FUTURE):
                     continue
                 if (mature_only and txo.is_coinbase_output()
-                        and txo.block_height + COINBASE_MATURITY > mempool_height):
+                        and txo.block_height + ecx.coinbase_maturity(txo.block_height) > mempool_height):  # ECX
                     continue
                 coins.append(txo)
                 continue

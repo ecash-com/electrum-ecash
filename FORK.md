@@ -74,13 +74,17 @@ state (wallets included) and resync: `rm -rf ~/.electrum-ecash`.
 
 ### Verified against the live chain
 
-Synced against `ssl://explorer.ecash.ninja:50002` (Fulcrum 2.1.4, protocol 1.6)
-on 2026-10-28: the full header chain PoW-verified to tip **973,578**, with zero
-rejected headers. That is still *before* the fork at 973,728, so the chain is
-Bitcoin's and the post-fork code paths (the reset, the 288-block retarget) are
-exercised only by unit tests so far. **Re-run this once the fork block is a few
-hundred blocks deep**, and expect to regenerate the final checkpoint entry then
-(see "Checkpoints").
+Synced from an empty data directory against `ssl://explorer.ecash.ninja:50002`
+(Fulcrum 2.1.4, protocol 1.6) on 2026-12-21: header chain verified to tip
+**987,858** with zero rejected headers. That covers the fork reset at 973,728,
+all 48 of the 288-block retargets before ASERT, and the first 19 ASERT blocks
+from 987,840. Every post-fork header's bits were also recomputed independently
+(a standalone port of the node's `CalculateASERTTarget` checked
+against all of `pow_tests.cpp`'s vectors): zero mismatches.
+
+Negative controls, same day: `4.8.3-ecx3` (no ASERT) stops at 987,839 and drops
+the server; this build pointed at a real Bitcoin server (`electrum.emzy.de`)
+stops at 973,727, the last shared block, and drops it.
 
 The same code did sync the betanet chain on 2026-09-21: 2,272 blocks past that
 network's fork, zero rejected headers. Betanet used Bitcoin's 2016-block
@@ -92,12 +96,14 @@ ECX is byte-identical to Bitcoin for keys and addresses: same genesis, same
 `bc` HRP, same WIF/xpub prefixes, SLIP-44 coin type `0'`. **A BTC address is an
 ECX address.** The consensus rules that differ and that a wallet can see are the
 replay-protection locktime, the difficulty reset at the fork block, and the new
-difficulty algorithm after it.
+difficulty algorithms after it, and (from 987,840) a longer coinbase maturity.
 
 | Change | Why |
 |---|---|
 | `blockchain.py` -- reset difficulty at the fork block | ECX forces a fixed target at block 973,728 (`bnNew.SetCompact(EcashForkBits)`). Without this, every ECX header fails PoW validation. The value is **not derivable** -- see `ecx.FORK_BITS`. |
 | `blockchain.py` -- post-fork difficulty algorithm | From the fork on, ECX retargets every **288** blocks with a 6:1 dampened adjustment instead of every 2016. A header's target is no longer a property of its 2016-header chunk, so `verify_chunk`, `can_connect` and the chainwork accounting compute it per height (`get_target_for_height`). See "Post-fork difficulty". |
+| `blockchain.py` -- ASERT from 987,840 | ecash v1.3.0 replaced the 288-block retarget with per-block **aserti3-2d** (Bitcoin Cash's ASERT, two-day half-life) from height 987,840. Without it the client rejects block 987,840 and every block after. See "ASERT". |
+| `address_synchronizer.py` -- 4032-block coinbase maturity | ecash v1.4.0 (soft fork): coinbases mined at or after 987,840 need **4032** confirmations, not 100. Otherwise the wallet shows young mining rewards as spendable and builds transactions the network rejects. `ecx.coinbase_maturity(height)`. |
 | `wallet.py` -- `nLockTime = 499999998` on all new txs | ECX's replay-protection marker (`LOCKTIME_THRESHOLD - 2`): final on ECX, permanently non-final on Bitcoin. Betanet used `- 1`; a tx with the old value is simply time-locked for ever on mainnet. |
 | `interface.py` -- refuse to broadcast unprotected txs | Defence in depth. The failure it prevents is silent and irreversible. |
 | `wallet.py` -- disable Lightning | No LN infrastructure on ECX. |
@@ -155,13 +161,11 @@ logo does not read on one of them.
 
 ## Known gaps
 
-- The post-fork difficulty code has not yet met a real post-fork header: the
-  fork block did not exist when this was written. It is unit-tested against
-  `pow.cpp`'s arithmetic (`tests/test_ecx.py`), but **sync against the live
-  chain once the fork is in** before calling it verified.
-- Checkpoints run through chunk 481 (height 971,711); the final entry, which pins
-  the last shared block 973,727 with the reset target, needs the fork block to
-  exist. `contrib/ecx/make-checkpoints.py` adds it. See "Checkpoints".
+- Electrum does not check header timestamps against median-time-past, and
+  ASERT makes the target a function of timestamps. A malicious server still
+  cannot forge work (every header's PoW is checked against the bits ASERT
+  demands), but this client trusts the node network's timestamp rules rather
+  than enforcing them. Same as Bitcoin Cash light wallets.
 - `testnet`/`signet`/`regtest` still point at Bitcoin's. The locktime change is
   unconditional, so they produce ECX-style transactions; repoint them at ECX's
   equivalents (ports 18533/38533/48533) before relying on them.
@@ -194,10 +198,10 @@ things actually separate the chains:
 
    It never connects and never advances. That is the guard doing its whole job.
 
-2. **The post-fork difficulty algorithm.** Every post-fork header must carry
-   exactly the bits the 288-block dampened retarget predicts from the preceding
-   window. A chain that reset at the same height with the same bits but retargets
-   differently fails at its first retarget.
+2. **The post-fork difficulty algorithms.** Every post-fork header must carry
+   exactly the bits the 288-block dampened retarget (to 987,839) or ASERT (from
+   987,840) predicts. A chain that reset at the same height with the same bits
+   but retargets differently fails at its first retarget.
 
 Checkpoints do **not** take part in this: they stop at the fork (a post-fork
 chunk has no single target, so the format cannot express one). They remain a
@@ -265,7 +269,31 @@ pure functions with no Electrum imports, tested in `tests/test_ecx.py`.
 `Blockchain.get_target_for_height(height, header_at)` applies them; `verify_chunk`
 passes a lookup that sees the chunk being verified, because a retarget window
 usually straddles the chunk boundary and those headers are not on disk yet.
-Chainwork after the fork is summed per 288-block period from the stored headers.
+Chainwork after the fork is summed per 288-block period from the stored headers
+(per header inside each period once ASERT is active; the cache stays per period).
+
+## ASERT
+
+Source: `ecash-com/bitcoin` commit `fbe09f6a58` ("consensus: activate
+ASERTI3-2D on ECX mainnet at height 987840", ecash v1.3.0):
+`consensus.ecash_asert_height`, `CalculateASERTTarget` and
+`GetNextASERTWorkRequired` in `src/pow.cpp`. From `h >= 987840` every block's
+bits are
+
+    ASERT(anchor.bits, time(h-1) - time(anchor-1), (h-1) - anchor)
+
+where the anchor is block **987,839** (the last 288-DAA block) and the time is
+measured from the anchor's **parent**. The half-life is two days, the spacing
+600 s, the 16-bit fixed-point exponent and the cubic `2^x` approximation are
+Bitcoin Cash's aserti3-2d unchanged. Two integer details decide exact agreement:
+the exponent's division truncates toward zero (C++), and the anchor is reduced to
+its top 23 bits before scaling. `ecx.asert_target` is a line-for-line port and is
+tested against every vector in the node's `pow_tests.cpp` and against real
+mainnet headers 987,840-987,845, which include a timestamp earlier than its
+parent's (a negative exponent).
+
+987,840 = 973,728 + 49 * 288, so ASERT starts on a retarget boundary and no
+288-block period mixes the two rules.
 
 ## Checkpoints
 
@@ -276,9 +304,9 @@ final shared Bitcoin block 973,727 together with the fork block's reset target.
 Everything from 973,728 on is downloaded and verified header by header. That is
 cheap -- the post-fork chain is tiny next to Bitcoin's 973k blocks.
 
-Currently shipped: **482 entries**, through height 971,711, generated 2026-10-28
-from a chain synced to 973,578. The last entry needs the fork block to exist.
-Once it is a day deep:
+Currently shipped: **483 entries, complete**, through height 973,727. The final
+entry was added 2026-12-21 from a chain synced to 987,858; its hash matches
+mempool.space's block 973,727. To regenerate:
 
 ```sh
 .venv/bin/python ./run_electrum daemon -d        # sync past the fork
